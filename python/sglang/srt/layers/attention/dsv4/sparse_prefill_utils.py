@@ -78,10 +78,11 @@ def use_dsv4_q8kv8_sparse_prefill(dsv4_prefill_backend: str = "auto") -> bool:
 class SparsePrefillWorkspace:
     """Backend-owned scratch storage for sparse prefill KV dequantization.
 
-    The workspace contents are fully overwritten before every attention call,
-    so token buckets and compression ratios can safely share one buffer. Sparse
-    prefill executes eagerly and serially on the supported paths, which makes it
-    safe to replace the scratch allocation when a larger extent is needed.
+    Normally the contents are overwritten before every attention call, so token
+    buckets and compression ratios can safely share one buffer. When compressed-KV
+    reuse is enabled, callers retain only the compressed prefix for the current
+    source-layer group and overwrite the SWA tail. Sparse prefill executes
+    eagerly and serially, which makes replacing a larger scratch allocation safe.
     """
 
     def __init__(self, device: torch.device):
@@ -338,6 +339,12 @@ class SparsePrefillChunkCache:
     compressed: Dict[int, CompressedGather] = field(default_factory=dict)
     swa_indices: Optional[torch.Tensor] = None
     swa_lengths: Optional[torch.Tensor] = None
+    # Ratio-1/2 reader layers share their source layer's compressed pool. Keep
+    # the already-dequantized workspace prefix alive while the source pool and
+    # chunk geometry remain identical; the per-layer SWA tail is overwritten.
+    compressed_dequant_key: Optional[tuple] = None
+    compressed_dequant_workspace_ptr: Optional[int] = None
+    compressed_dequant_rows: int = 0
     # Host lengths avoid a device synchronization when sizing ragged gathers.
     seq_lens_cpu: Optional[list[int]] = None
 
@@ -561,9 +568,10 @@ class SparsePrefillChunkCache:
         seq_lens_cpu = self.seq_lens_cpu
         if seq_lens_cpu is None:
             seq_lens_cpu = self.seq_lens.tolist()
-        lengths_cpu = [int(length) // compress_ratio for length in seq_lens_cpu]
-        total_compressed = sum(lengths_cpu)
-        lengths = torch.tensor(lengths_cpu, dtype=torch.int32, device=device)
+        total_compressed = sum(int(n) // compress_ratio for n in seq_lens_cpu)
+        lengths = torch.div(
+            self.seq_lens, compress_ratio, rounding_mode="floor"
+        ).to(torch.int32)
         ends = lengths.cumsum(0, dtype=torch.int32)
         compressed_base = ends - lengths
         swa_base = total_compressed + self.swa_offsets[:-1]
@@ -628,3 +636,30 @@ class SparsePrefillChunkCache:
             swa_indices=self.swa_indices,
             swa_lengths=self.swa_lengths,
         )
+
+    def has_reusable_compressed_dequant(
+        self,
+        key: tuple,
+        n_compressed: int,
+        workspace: torch.Tensor,
+    ) -> bool:
+        return (
+            self.compressed_dequant_key == key
+            and self.compressed_dequant_rows == n_compressed
+            and self.compressed_dequant_workspace_ptr == workspace.data_ptr()
+        )
+
+    def mark_compressed_dequant(
+        self,
+        key: tuple,
+        n_compressed: int,
+        workspace: torch.Tensor,
+    ) -> None:
+        self.compressed_dequant_key = key
+        self.compressed_dequant_rows = n_compressed
+        self.compressed_dequant_workspace_ptr = workspace.data_ptr()
+
+    def invalidate_compressed_dequant(self) -> None:
+        self.compressed_dequant_key = None
+        self.compressed_dequant_rows = 0
+        self.compressed_dequant_workspace_ptr = None

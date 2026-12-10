@@ -2226,6 +2226,66 @@ class DeepseekV4AttnBackend(
             )
         return metadata
 
+    def _should_skip_late_layers_for_intermediate_chunk(
+        self, forward_batch: ForwardBatch
+    ) -> bool:
+        """Whether this whole TP rank set can omit the bounded-replay tail.
+
+        Intermediate chunks only need layers before the first bounded-replay
+        layer. The final chunk recomputes the tail rows, including the complete
+        SWA window, so earlier chunks need not materialize their late layers.
+        Keep a batch where any request finishes in this chunk, and keep mixed
+        prefill/decode batches on the existing path.
+        """
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+            is_in_breakable_cuda_graph,
+        )
+
+        if (
+            not self.enable_decoder_swa_bounded_replay
+            or not envs.MX_ENABLE_DSV41_SKIP_INTERMEDIATE_CHUNK_TAIL.get()
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+            # ``is_extend_in_batch`` is also true for an ordinary EXTEND
+            # batch. Only a genuinely mixed prefill/decode batch requires the
+            # decode rows to execute the bounded-replay tail.
+            or forward_batch.forward_mode.is_mixed()
+            or is_in_breakable_cuda_graph()
+            or forward_batch.orig_seq_lens is None
+            or forward_batch.extend_prefix_lens_cpu is None
+            or forward_batch.extend_seq_lens_cpu is None
+        ):
+            return False
+
+        bs = forward_batch.batch_size
+        orig_lens_cpu = forward_batch.orig_seq_lens[:bs].tolist()
+        if len(orig_lens_cpu) != bs:
+            return False
+
+        local_skip = all(
+            prefix + extend < orig
+            and orig - (prefix + extend) >= SWA_WINDOW
+            for prefix, extend, orig in zip(
+                forward_batch.extend_prefix_lens_cpu,
+                forward_batch.extend_seq_lens_cpu,
+                orig_lens_cpu,
+            )
+        )
+
+        # DP-attention ranks may have different requests. All ranks must make
+        # the same choice because the tail path participates in collectives.
+        # TP/CP ranks share the scheduler metadata, so their local decision is
+        # identical and does not require a per-prefill-chunk collective.
+        parallel = get_parallel()
+        if not parallel.attn_dp_enabled:
+            return local_skip
+        vote = torch.tensor(
+            [int(local_skip)],
+            dtype=torch.int32,
+            device=forward_batch.seq_lens.device,
+        )
+        vote = parallel.tp_group.all_reduce(vote)
+        return int(vote.item()) == parallel.tp_size
+
     def _late_layer_tail_cp_layout(
         self,
         forward_batch: ForwardBatch,
@@ -3007,10 +3067,17 @@ class DeepseekV4AttnBackend(
         self.encoder_replay = forward_batch.encoder_swa_replay
         self.forward_metadata = self._build_forward_metadata(forward_batch)
         self.init_forward_metadata_in_graph(forward_batch)
+        skip_intermediate_tail = (
+            self._should_skip_late_layers_for_intermediate_chunk(forward_batch)
+        )
+        forward_batch.skip_late_layers_for_intermediate_chunk = (
+            skip_intermediate_tail
+        )
         self.tail_forward_metadata = (
             self._build_late_layer_tail_metadata(forward_batch)
             if self.enable_decoder_swa_bounded_replay
             and forward_batch.forward_mode.is_extend_without_speculative()
+            and not skip_intermediate_tail
             else None
         )
 
@@ -5019,6 +5086,30 @@ class DeepseekV4AttnBackend(
             )
             self.forward_metadata.sparse_prefill_cache = cache
 
+        def compressed_reuse_key(
+            ratio: int,
+            source_k_cache: torch.Tensor,
+            page_size: int,
+            n_compressed: int,
+        ) -> Optional[tuple]:
+            if (
+                not envs.MX_ENABLE_PREFILL_COMPRESSED_KV_REUSE.get()
+                or not _is_maca
+                or ratio not in (1, 2)
+                or not is_cp_active(forward_batch)
+                or token_to_kv_pool.dtype is not torch.int8
+                or source_k_cache.dtype is not torch.int8
+            ):
+                return None
+            return (
+                token_to_kv_pool.source_layer_of(layer_id),
+                source_k_cache.data_ptr(),
+                str(token_to_kv_pool.get_extra_key_layout(layer_id)),
+                page_size,
+                n_compressed,
+                cache.swa_token_ids.numel(),
+            )
+
         # Resolve the workspace + indices for this ratio, then dequant
         # SWA + compressed regions directly into the workspace (no torch.cat).
         compressed_slice = None
@@ -5030,6 +5121,9 @@ class DeepseekV4AttnBackend(
             combined_indices = cache.c0_combined_indices
             combined_lens = cache.c0_combined_lens
             swa_slice = workspace
+            # Ratio-0 uses the full workspace and therefore overwrites any
+            # previously cached compressed prefix.
+            cache.invalidate_compressed_dequant()
         else:
             extra_page_size = token_to_kv_pool.get_extra_key_page_size(layer_id)
             extra_k_cache = token_to_kv_pool.get_extra_key_buffer(layer_id)
@@ -5109,19 +5203,34 @@ class DeepseekV4AttnBackend(
         # main cache with V41_FP4 compressed caches, an INT8 main cache with
         # INT8 compressed ones).
         if compressed_slice is not None:
-            dequant(
+            reuse_key = compressed_reuse_key(
+                compress_ratio,
                 extra_k_cache,
-                flat_token_ids,
-                page_size=extra_page_size,
-                out=compressed_slice,
-                layout=token_to_kv_pool.get_extra_key_layout(layer_id),
-                dcp_size=(
-                    token_to_kv_pool.get_dsv4_dcp_pool_shards(compress_ratio)
-                    if replicate_dcp_kv
-                    else 1
-                ),
-                dcp_rank=token_to_kv_pool.dsv4_dcp_rank if replicate_dcp_kv else 0,
+                extra_page_size,
+                compressed_slice.shape[0],
             )
+            if reuse_key is None or not cache.has_reusable_compressed_dequant(
+                reuse_key, compressed_slice.shape[0], workspace
+            ):
+                dequant(
+                    extra_k_cache,
+                    flat_token_ids,
+                    page_size=extra_page_size,
+                    out=compressed_slice,
+                    layout=token_to_kv_pool.get_extra_key_layout(layer_id),
+                    dcp_size=(
+                        token_to_kv_pool.get_dsv4_dcp_pool_shards(compress_ratio)
+                        if replicate_dcp_kv
+                        else 1
+                    ),
+                    dcp_rank=token_to_kv_pool.dsv4_dcp_rank if replicate_dcp_kv else 0,
+                )
+                if reuse_key is None:
+                    cache.invalidate_compressed_dequant()
+                else:
+                    cache.mark_compressed_dequant(
+                        reuse_key, compressed_slice.shape[0], workspace
+                    )
         dequant(
             token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
             swa_token_ids,

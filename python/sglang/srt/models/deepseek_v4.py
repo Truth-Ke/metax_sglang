@@ -959,7 +959,10 @@ class MqaAttentionBase(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("wkv", prefix),
             )
-        self.fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+        self.fused_quant = (
+            envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
+            or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+        )
         self.q_norm = RMSNorm(
             self.q_lora_rank, 
             eps=self.eps,
@@ -2899,7 +2902,9 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
 
         self.fused_quant = envs.MX_ENABLE_FUSE_RMSNORM_QUANT.get()
-        fuse_attention_input_quant = self.fused_quant
+        fuse_attention_input_quant = (
+            self.fused_quant or envs.MX_ENABLE_FUSE_RMSNORM_QUANT_PREFILL.get()
+        )
         if fuse_attention_input_quant and is_maca() and config.hc_pre_from_prev_sublayer:
             fuse_attention_input_quant = (
                 (not is_nextn or self.self_attn.accepts_maca_int8_draft_input)
@@ -3513,12 +3518,15 @@ class DeepseekV4DecoderLayer(nn.Module):
         input_ids: torch.Tensor,
         forward_batch: ForwardBatch,
         input_ids_global: torch.Tensor,
+        attention_only: bool = False,
     ) -> mhc.HcState:
         """The layer's two hyper-connections, each collapsing with the previous one's
         pre-mix."""
         self._init_boundaries()
         stats_stream = None
-        if mhc.use_stats_stream(self.hc_cfg, forward_batch, state.residual):
+        if not attention_only and mhc.use_stats_stream(
+            self.hc_cfg, forward_batch, state.residual
+        ):
             stats_stream = self.hc_stats_stream
 
         def run_attn_hc(state: mhc.HcState) -> mhc.HcState:
@@ -3535,8 +3543,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             state.release()
             del state
             world_size = self.self_attn.attn_tp_size
-            fuse_all_reduce_mhc = self._can_fuse_attn_mhc and can_fuse_all_reduce(
-                x.shape[0], self.hc_cfg.hidden
+            fuse_all_reduce_mhc = (
+                False
+                if attention_only
+                else self._can_fuse_attn_mhc
+                and can_fuse_all_reduce(x.shape[0], self.hc_cfg.hidden)
             )
             with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
                 y = self.self_attn(
@@ -3547,6 +3558,8 @@ class DeepseekV4DecoderLayer(nn.Module):
                     defer_all_reduce=fuse_all_reduce_mhc,
                 )
             del x
+            if attention_only:
+                return mhc.HcState(residual)
             return mhc.run_attn_post(
                 self.attn_hc,
                 y,
@@ -3586,6 +3599,8 @@ class DeepseekV4DecoderLayer(nn.Module):
                 precomputed=precomputed,
             )
 
+        if attention_only:
+            return run_attn_hc(state)
         return run_ffn_hc(run_attn_hc(state))
 
     def _run_moe_ffn_dp_sync(
@@ -4339,6 +4354,7 @@ class DeepseekV4Model(nn.Module):
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
         tail = None
+        skip_intermediate_tail = False
         if (
             self.late_layer_start is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -4350,12 +4366,17 @@ class DeepseekV4Model(nn.Module):
                 f" late_layer_start={self.late_layer_start}"
             )
             self._check_late_layer_tail_readers(forward_batch)
-            attn_backend = get_attn_backend()
-            tail = attn_backend.tail_forward_metadata.late_layer_tail
+            skip_intermediate_tail = (
+                forward_batch.skip_late_layers_for_intermediate_chunk
+            )
+            if not skip_intermediate_tail:
+                attn_backend = get_attn_backend()
+                tail = attn_backend.tail_forward_metadata.late_layer_tail
         late_dp_counts = None
         saved_dp = None
         if (
             self.late_layer_start is not None
+            and not skip_intermediate_tail
             and get_parallel().attn_dp_size > 1
             and (forward_batch.is_extend_in_batch or _is_hip)
         ):
@@ -4380,6 +4401,20 @@ class DeepseekV4Model(nn.Module):
         assert not get_forward().sp_active
         state = mhc.HcState(hidden_states)
         for i in range(self.start_layer, self.end_layer):
+            attention_only = (
+                skip_intermediate_tail and i + 1 == self.late_layer_start
+            )
+            if skip_intermediate_tail and i == self.late_layer_start:
+                # No logits from an intermediate chunk are consumed, and the
+                # final chunk recomputes the complete SWA tail.
+                if capture_dspark:
+                    # Keep the packed capture row count for LogitsProcessor, but
+                    # mark its content invalid so DSpark does not inject it.
+                    placeholder_aux = state.residual.mean(dim=1)
+                    for layer_id in self.dspark_layers_to_capture:
+                        if layer_id >= self.late_layer_start:
+                            dspark_aux_hidden_states.append(placeholder_aux)
+                return state.residual, state.pre, None
             if tail is not None and i == self.late_layer_start:
                 # Decode reaches back at most SWA_WINDOW positions.
                 if tail_in_graph:
@@ -4448,7 +4483,7 @@ class DeepseekV4Model(nn.Module):
                 else get_global_expert_distribution_recorder().with_current_layer(i)
             )
             with ctx:
-                if _is_hip and self.layers[i].hc_boundary_fused:
+                if not attention_only and _is_hip and self.layers[i].hc_boundary_fused:
                     state = _hip.forward_layer_fused_boundary(
                         self,
                         i,
@@ -4466,7 +4501,15 @@ class DeepseekV4Model(nn.Module):
                     input_ids=input_ids,
                     forward_batch=forward_batch,
                     input_ids_global=input_ids_global,
+                    attention_only=attention_only,
                 )
+            if attention_only:
+                if capture_dspark:
+                    placeholder_aux = state.residual.mean(dim=1)
+                    for layer_id in self.dspark_layers_to_capture:
+                        if layer_id >= self.late_layer_start:
+                            dspark_aux_hidden_states.append(placeholder_aux)
+                return state.residual, state.pre, None
         state = state.materialized(self.layers[self.end_layer - 1].hc_cfg)
         if saved_dp is not None:
             exit_late_layer_dp(forward_batch, saved_dp)
@@ -4771,6 +4814,13 @@ class DeepseekV4Model(nn.Module):
 
         pre_hc_head = hidden_states.flatten(1)
 
+        if forward_batch.skip_late_layers_for_intermediate_chunk:
+            # Intermediate chunks have no logits consumer. The final chunk
+            # recomputes the tail and performs the real HC head and final norm.
+            if capture_dspark:
+                return (pre_hc_head, pre_hc_head), dspark_aux_hidden_states
+            return pre_hc_head, pre_hc_head
+
         if self.hc_pre_from_prev_sublayer:
             from sglang.kernels.ops.layernorm.mhc import hc_combine
 
@@ -5030,6 +5080,25 @@ class DeepseekV4ForCausalLM(nn.Module):
         self.capture_aux_hidden_states = True
         self.model.dspark_layers_to_capture = list(layer_ids)
 
+    def postprocess_cp_logits_output(self, output, forward_batch):
+        output.skip_dspark_prefill_injection = (
+            self._should_skip_dspark_prefill_injection(forward_batch)
+        )
+        return output
+
+    def _should_skip_dspark_prefill_injection(self, forward_batch) -> bool:
+        dspark_layers_to_capture = self.model.dspark_layers_to_capture
+        late_layer_start = self.model.late_layer_start
+        return bool(
+            forward_batch.skip_late_layers_for_intermediate_chunk
+            and dspark_layers_to_capture is not None
+            and late_layer_start is not None
+            and any(
+                layer_id >= late_layer_start
+                for layer_id in dspark_layers_to_capture
+            )
+        )
+
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """V4 only fuses when explicitly asked to, and then the checkpoint must
@@ -5127,6 +5196,7 @@ class DeepseekV4ForCausalLM(nn.Module):
             self.capture_aux_hidden_states
             and self.model.late_layer_start is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
+            and not forward_batch.skip_late_layers_for_intermediate_chunk
         ):
             tail = get_attn_backend().tail_forward_metadata.late_layer_tail
             input_ids = tail.rows(input_ids)
@@ -5159,6 +5229,9 @@ class DeepseekV4ForCausalLM(nn.Module):
                 if tail.real_rows_count is not None
                 else tail.token_indices
             )
+        output.skip_dspark_prefill_injection = (
+            self._should_skip_dspark_prefill_injection(forward_batch)
+        )
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:
