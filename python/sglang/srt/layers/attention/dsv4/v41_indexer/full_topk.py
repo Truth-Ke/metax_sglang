@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention.dsa.litetopk_prefill import fp4_indexer_topk
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
 )
+from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged
 from sglang.srt.layers.attention.dsv4.indexer import topk_transform_paged_from_metadata
 
 from .scoring import (
@@ -213,6 +214,20 @@ class FullTopKIndexer:
                 end=d.lens.to(torch.int32),
                 sorted_index=False,
                 output_idx=inputs.out_page_indices[: d.bs],
+            )
+            return
+        if d.slots is None:
+            # int8/MACA decode: keep the fused top-k kernel. select_decode's
+            # non-paged branch would run torch.topk + write_decode over the
+            # captured max-width score rows on every step.
+            metadata = inputs.paged_metadata
+            topk_transform_paged(
+                d.scores,
+                d.lens.to(torch.int32),
+                metadata.page_table,
+                inputs.out_page_indices,
+                metadata.compressed_page_size,
+                inputs.out_raw_indices,
             )
             return
         select_decode(inputs, d, inputs.indexer.index_topk)

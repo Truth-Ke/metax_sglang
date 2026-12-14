@@ -6,6 +6,7 @@ memory budget), the paged pool, or the published blocks of a sparse table."""
 from __future__ import annotations
 
 import functools
+import inspect
 from typing import Iterator, Optional, Tuple
 
 import torch
@@ -68,6 +69,38 @@ FLAT_LOGITS_WIDTH_ALIGN = 64
 def flat_index_logits_row_alignment(heads: int) -> int:
     """Query rows per 128-head-row MMA tile of the flat score kernel."""
     return 128 // heads
+
+
+def _max_seqlen_k_kwargs(fn, value: int) -> dict:
+    """Pass ``max_seqlen_k`` only when the installed DeepGEMM exposes it.
+
+    The 0.5.22 branch added the compact-output argument as an OOM fix, but a
+    MetaX DeepGEMM built for 0.5.21 does not accept it. Keeping the call
+    compatible lets the same source run against both wheels; the 512 MiB
+    score budget still bounds the prefill workspace.
+    """
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    return {"max_seqlen_k": value} if "max_seqlen_k" in params else {}
+
+
+def _align_score_rows(logits: torch.Tensor, align: int) -> torch.Tensor:
+    """Pad the row stride of ``logits`` to a multiple of ``align`` elements.
+
+    The fused top-k kernels load score rows with 16-byte vectorized reads
+    and reject a row stride that is not a multiple of 4 fp32 elements. The
+    tilelang int8 logits backends size the output by the tile's max window
+    (or ``max_seq_len``) instead of the caller's aligned width, so the
+    stride is not guaranteed to be aligned: copy only when it is not.
+    """
+    stride = logits.stride(0)
+    if stride % align == 0:
+        return logits
+    padded = logits.new_empty((logits.shape[0], ceil_align(stride, align)))
+    padded[:, : logits.shape[1]].copy_(logits)
+    return padded
 
 
 def flat_index_logits_rows_per_tile(
@@ -197,18 +230,19 @@ def flat_index_logits_tiles(
                 ),
             )
         elif kind.is_int8 and is_maca():
-            yield (
-                tile,
-                int8_mqa_logits(
-                    q[tile],
-                    kv,
-                    weights[tile],
-                    tile_starts,
-                    tile_starts + lengths[tile],
-                    clean_logits=False,
-                    max_seqlen_k=width,
-                )
+            logits = int8_mqa_logits(
+                q[tile],
+                kv,
+                weights[tile],
+                tile_starts,
+                tile_starts + lengths[tile],
+                clean_logits=False,
+                **_max_seqlen_k_kwargs(int8_mqa_logits, width),
             )
+            aligned = _align_score_rows(logits, FLAT_LOGITS_WIDTH_ALIGN)
+            del logits
+            yield tile, aligned
+            del aligned
 
 
 def deep_gemm_fp4_paged_mqa_logits(

@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 
 # TODO: use a per-forward mqa_logits_budget_bytes() budget that also
 # leaves room for candidate block ids and block-selection scratch.
-_DEEP_GEMM_SCORE_BUDGET_BYTES = 2 << 30
+_DEEP_GEMM_SCORE_BUDGET_BYTES = 512 << 20
 
 
 class DeepGEMMDecodeData(msgspec.Struct, frozen=True):
@@ -546,7 +546,7 @@ class DecodeScores(msgspec.Struct, frozen=True):
     bs: int
     lmax: int
     lens: torch.Tensor  # [bs]
-    slots: torch.Tensor  # [bs, lmax]
+    slots: Optional[torch.Tensor]  # [bs, lmax]; None keeps the fused top-k path
     scores: torch.Tensor  # [bs, lmax]
 
 
@@ -730,7 +730,6 @@ def decode_scores(
         return None
 
     j = torch.arange(lmax, device=pos.device)
-    slots = req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64) // ratio
     kind = dsv4_index_cache_kind()
     if kind.is_int8 and is_maca():
         from deep_gemm import int8_paged_mqa_logits
@@ -760,8 +759,12 @@ def decode_scores(
             lmax,
             False,
         )
-        return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=slots, scores=scores)
+        # slots=None routes select_decode to the fused topk_transform_paged
+        # kernel; materializing slots here would build a [bs, lmax] int64
+        # table and fall into the torch topk + write_decode path every step.
+        return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=None, scores=scores)
 
+    slots = req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64) // ratio
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)

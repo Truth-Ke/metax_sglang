@@ -878,6 +878,7 @@ def invoke_fused_moe_kernel(
     scale_t: Optional[torch.Tensor] = None,
     swiglu_alpha: Optional[float] = None,
     swiglu_limit: Optional[float] = None,
+    kernel_key: str = "",
 ) -> None:
     """Skip inactive experts, including with filter_expert=False.
 
@@ -1291,6 +1292,7 @@ def invoke_fused_moe_kernel(
             num_tokens_post_padded,
             mul_routed_weight,
             filter_expert=filter_expert,
+            kernel_key=kernel_key,
         )
     else:
         if a_use_tma or b_use_tma:

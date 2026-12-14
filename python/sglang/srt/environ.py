@@ -923,6 +923,19 @@ class Envs:
     MX_OPT_MHC_POST = EnvBool(True)
     MX_ENABLE_FUSE_ACT_FP8_QUANT = EnvBool(False)
     MX_TRANS_FP8_SCALE_LAYOUT = EnvBool(False)
+    # Route the H=5120, HC=4 BF16 mhc_post through the Triton candidate.
+    SGLANG_OPT_MHC_POST_CANDIDATE = EnvBool(False)
+    SGLANG_OPT_MHC_PRE_CANDIDATE = EnvBool(False)
+    # Route the DSV4 candidate-block selection through the in-tree JIT
+    # amax8_varlen + topk_transform_paged_v2 instead of torch topk (decode
+    # mask path and prefill publish path).
+    SGLANG_OPT_DSV4_CAND_TOPK_JIT = EnvBool(False)
+    # Route the DSV4 decode token top-k (dense-block publish/consume) through
+    # the JIT topk_transform_paged_v2 instead of the v1 topk_transform_paged
+    # (AOT mcoplib when MX_OPT_TOPK_TRANSFORM=1, JIT v1 otherwise).
+    # Default OFF (Gate 3 baseline); enable with
+    # SGLANG_OPT_DSV4_TOKEN_TOPK_V2=1 for the chosen-operator e2e run.
+    SGLANG_OPT_DSV4_TOKEN_TOPK_V2 = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime

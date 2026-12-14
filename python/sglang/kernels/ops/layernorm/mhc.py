@@ -1377,6 +1377,19 @@ def mhc_post(
         residual = strict_contiguous(residual)
         post_layer_mix = strict_contiguous(post_layer_mix)
         comb_res_mix = strict_contiguous(comb_res_mix)
+    if envs.SGLANG_OPT_MHC_POST_CANDIDATE.get():
+        # Triton replacement for the mcoplib dispatch, measured on C550 at
+        # ~4.5x the host-submit-bound baseline; shape/dtype-exact only, so any
+        # other call falls through to the path below.
+        from .mhc_post_candidate import (
+            mhc_post_candidate_fast,
+            supports as _mhc_post_candidate_supports,
+        )
+
+        if _mhc_post_candidate_supports(x, residual, post_layer_mix, comb_res_mix):
+            return mhc_post_candidate_fast(
+                x, residual, post_layer_mix, comb_res_mix
+            )
 
     if envs.MX_OPT_MHC_POST.get() and (post := _mcoplib_mhc_op("mhc_post")) is not None:
         return post(x, residual, post_layer_mix, comb_res_mix)

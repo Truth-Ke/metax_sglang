@@ -256,6 +256,15 @@ def base_include_paths() -> List[str]:
     includes, _, _ = tvm_ffi_paths()
     if is_hip_runtime():
         return [*includes, f"{rocm_home()}/include"]
+    if is_maca_runtime():
+        # Unlike nvcc, the cu-bridge driver does not add its own headers to the
+        # search path (nor does it add the MACA root's), so every MACA JIT
+        # build needs them here explicitly.
+        paths = [*includes, f"{cuda_home()}/include"]
+        maca = f"{maca_home()}/include"
+        if maca not in paths:
+            paths.append(maca)
+        return paths
     return list(includes)
 
 

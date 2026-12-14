@@ -14,14 +14,15 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     candidate_block_mask,
     candidate_row_lens,
     candidate_topk,
+    mask_candidate_scores_,
     select_candidate_block_ids,
+    select_candidate_block_mask,
     topk_among_blocks,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
 from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
 from sglang.srt.utils import is_maca
-
 from .scoring import (
     DeepGEMMPrefillData,
     PagedDecodeScores,
@@ -60,6 +61,8 @@ class BlockIds(CandidateMetadata, msgspec.Struct):
     rows_per_request: Optional[List[int]] = None
     # Hopper decode materializes this once at the source and reuses it in consumers.
     decode_mask: Optional[torch.Tensor] = None
+    # MACA INT8 decode keeps one bool per candidate block, shared by consumers.
+    mask: Optional[torch.Tensor] = None
 
     def tail(self, rows_per_request: List[int]) -> BlockIds:
         assert self.rows_per_request is not None, "prefill block ids missing"
@@ -68,7 +71,95 @@ class BlockIds(CandidateMetadata, msgspec.Struct):
             tail_rows_per_request=rows_per_request,
             device=self.blocks.device,
         )
-        return BlockIds(blocks=self.blocks[rows], rows_per_request=rows_per_request)
+        return BlockIds(
+            blocks=self.blocks[rows],
+            rows_per_request=rows_per_request,
+            decode_mask=(
+                self.decode_mask[rows] if self.decode_mask is not None else None
+            ),
+            mask=self.mask[rows] if self.mask is not None else None,
+        )
+
+
+# Decode token top-k path statistics: which implementation each call took.
+_TOKEN_TOPK_STATS = {"v1": 0, "v2": 0}
+
+
+def _token_topk_v2_eligible(
+    scores: torch.Tensor,
+    lens32: torch.Tensor,
+    page_size: int,
+    out_page_indices: torch.Tensor,
+) -> bool:
+    """Whether ``topk_transform_paged_v2`` may replace the deployed v1 call.
+
+    Preconditions are the ones the deployed v2 callers assert (fp32 scores,
+    unit column stride, 16-byte row stride, int32 output, 0 < k <= 2048,
+    power-of-two page size, one length per row). The dispatch falls back to v1
+    outside this contract, so an out-of-contract call cannot regress.
+    """
+    k = out_page_indices.shape[1]
+    return (
+        scores.dtype == torch.float32
+        and scores.dim() == 2
+        and scores.stride(1) == 1
+        and scores.stride(0) % 4 == 0
+        and out_page_indices.dtype == torch.int32
+        and 0 < k <= 2048
+        and page_size > 0
+        and (page_size & (page_size - 1)) == 0
+        and lens32.reshape(-1).numel() == out_page_indices.shape[0]
+    )
+
+
+def _token_topk_transform(
+    scores: torch.Tensor,
+    lens: torch.Tensor,
+    metadata,
+    out_page_indices: torch.Tensor,
+    out_raw_indices: Optional[torch.Tensor],
+) -> None:
+    """Decode token top-k: deployed v1 by default, JIT v2 under the flag.
+
+    ``topk_transform_paged_v2`` takes the same scores/page-table/output contract
+    as v1. On MACA its routing plan is a host-side no-op (no cluster path), so
+    ``plan_topk_v2`` only allocates the metadata buffer and launches nothing.
+    """
+    from sglang.srt.environ import envs
+
+    lens32 = lens.to(torch.int32)
+    page_size = metadata.compressed_page_size
+    use_v2 = envs.SGLANG_OPT_DSV4_TOKEN_TOPK_V2.get() and _token_topk_v2_eligible(
+        scores, lens32, page_size, out_page_indices
+    )
+    if use_v2:
+        from sglang.kernels.ops.attention.dsv4 import (
+            plan_topk_v2,
+            topk_transform_paged_v2,
+        )
+
+        topk_transform_paged_v2(
+            scores,
+            lens32.reshape(-1),
+            metadata.page_table,
+            out_page_indices,
+            page_size,
+            plan_topk_v2(lens32.reshape(-1)),
+            out_raw_indices,
+        )
+        _TOKEN_TOPK_STATS["v2"] += 1
+        return
+    from sglang.kernels.ops.attention.dsv4 import topk_transform_paged
+
+    topk_transform_paged(
+        scores,
+        lens32,
+        metadata.page_table,
+        out_page_indices,
+        page_size,
+        out_raw_indices,
+    )
+    _TOKEN_TOPK_STATS["v1"] += 1
 
 
 class DenseBlocksBackend:
@@ -130,27 +221,18 @@ class DenseBlocksBackend:
         )
         if d is None:
             return None
-        kind = dsv4_index_cache_kind()
-        if kind.is_int8 and is_maca():
-            from sglang.kernels.ops.attention.dsv4 import topk_transform_paged
-            published = BlockIds(
-                blocks=select_candidate_block_ids(
-                    d.scores,
-                    d.lens[:, None],
-                    topk_blocks=self.topk_blocks,
-                    block_size=self.block_size,
-                )
+        if d.slots is None:
+            blocks, keep = select_candidate_block_mask(
+                d.scores, d.lens, self.topk_blocks, self.block_size
             )
-            metadata = inputs.paged_metadata
-            topk_transform_paged(
+            _token_topk_transform(
                 d.scores,
-                d.lens.to(torch.int32),
-                metadata.page_table,
+                d.lens,
+                inputs.paged_metadata,
                 inputs.out_page_indices,
-                metadata.compressed_page_size,
                 None,
             )
-            return published
+            return BlockIds(blocks=blocks, mask=keep)
         if isinstance(d, PagedDecodeScores):
             assert self.block_size == 8
             blocks = amax_topk_blocks(
@@ -189,6 +271,42 @@ class DenseBlocksBackend:
         if isinstance(d, PagedDecodeScores):
             assert published.decode_mask is not None
             select_decode(inputs, d, inputs.indexer.index_topk)
+            return
+        if d.slots is None:
+            consume = published.mask
+            assert consume is not None
+            # This layer owns d.scores; no subsequent operation needs its
+            # unmasked values. Preserve the old mask -> native top-k flow.
+            mask_candidate_scores_(d.scores, consume, d.lens, self.block_size)
+            metadata = inputs.paged_metadata
+            # Ordinarily the candidate budget guarantees at least topk picks
+            # whenever lens > topk. Small budgets need to drop masked picks
+            # returned by a fixed-width native top-k, matching the -1 padding.
+            may_underfill = (
+                (self.topk_blocks - 1) * self.block_size
+                < inputs.out_page_indices.shape[1]
+            )
+            # 0.5.22's DecodeInputs carries no out_raw_indices; only the
+            # prefill/verify path does. The underfill fallback allocates its
+            # own scratch when needed.
+            raw = getattr(inputs, "out_raw_indices", None)
+            if may_underfill and raw is None:
+                raw = torch.empty_like(inputs.out_page_indices)
+            _token_topk_transform(
+                d.scores,
+                d.lens,
+                metadata,
+                inputs.out_page_indices,
+                raw,
+            )
+            if may_underfill:
+                valid = (raw >= 0) & (raw < d.lens[:, None])
+                columns = raw.clamp(0, d.lmax - 1).to(torch.int64)
+                valid &= consume.gather(1, columns // self.block_size)
+                inputs.out_page_indices.masked_fill_(~valid, -1)
+                out_raw = getattr(inputs, "out_raw_indices", None)
+                if out_raw is not None:
+                    out_raw.masked_fill_(~valid, -1)
             return
         k = min(inputs.indexer.index_topk, d.lmax)
         idx = topk_among_blocks(
@@ -381,7 +499,10 @@ def _publish_prefill_blocks(
     blocks = torch.full(
         (data.num_rows, width), -1, dtype=torch.int32, device=selected.device
     )
+    from sglang.srt.environ import envs
+
     zero_offsets = torch.zeros_like(data.compress_lens) if fast_block_topk else None
+    use_jit_topk = envs.SGLANG_OPT_DSV4_CAND_TOPK_JIT.get()
     for tile, logits in score_tiles(data, kv):
         if fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width:
             lens = data.compress_lens[tile]
@@ -398,12 +519,22 @@ def _publish_prefill_blocks(
                 topk_blocks=topk_blocks,
                 block_size=block_size,
             )
-        topk_ragged(
-            logits,
-            data.compress_lens[tile],
-            out=selected[tile],
-            offsets=data.request_starts[tile],
-        )
+        if use_jit_topk:
+            from sglang.kernels.ops.attention.dsv4 import topk_transform_ragged_v2
+
+            topk_transform_ragged_v2(
+                logits,
+                data.compress_lens[tile],
+                out_offsets=data.request_starts[tile],
+                out_indices=selected[tile],
+            )
+        else:
+            topk_ragged(
+                logits,
+                data.compress_lens[tile],
+                out=selected[tile],
+                offsets=data.request_starts[tile],
+            )
         # Free this tile's logits before the generator scores the next one.
         del logits
     if fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width:

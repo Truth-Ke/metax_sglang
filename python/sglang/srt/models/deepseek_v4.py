@@ -4870,6 +4870,15 @@ class DeepseekV4ForCausalLM(
 ):
     supports_cuda_vmm_feature_transport = True
 
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        """Compile the optional mhc_post Triton buckets outside graph capture."""
+        if not envs.SGLANG_OPT_MHC_POST_CANDIDATE.get():
+            return
+        from sglang.kernels.ops.layernorm.mhc_post_candidate import warm_buckets
+
+        hidden = getattr(model_runner.model_config, "hidden_size", 0)
+        warm_buckets(device=model_runner.device, hidden=hidden)
+
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
         # The loader hands this mapper to every quant config; other formats were
