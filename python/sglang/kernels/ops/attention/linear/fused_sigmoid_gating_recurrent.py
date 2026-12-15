@@ -1,4 +1,5 @@
 import functools
+import os
 from typing import Optional
 
 import torch
@@ -98,6 +99,9 @@ def _select_recurrent_launch_config(
         # updates independently, so BV=4 spreads the serial per-token chain
         # over 8x the CTAs with identical output (6.99 vs 13.66 us isolated).
         return 4, 1
+    bv = os.environ.get("SGLANG_GDN_REC_BV")
+    if bv and not is_kda:
+        return int(bv), int(os.environ.get("SGLANG_GDN_REC_WARPS", "1"))
     return min(triton.next_power_of_2(v), 32), 1
 
 

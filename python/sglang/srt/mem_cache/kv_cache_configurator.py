@@ -2945,6 +2945,9 @@ class KVCacheConfigurator:
                 qsa_compress_ratio=qsa_profile.compress_ratio,
                 qsa_token_topk=qsa_profile.budget,
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
+                num_draft_tokens=int(
+                    getattr(get_spec(), "speculative_num_draft_tokens", 0) or 0
+                ),
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
             )
         if self.modelslim_cache_layout is not None:

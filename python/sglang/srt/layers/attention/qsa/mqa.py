@@ -121,6 +121,8 @@ _TILELANG_DTYPES = {
 
 # gfx942 (MI300X/MI325X) has 64 KiB of LDS per workgroup; gfx950 has 160 KiB.
 _GFX942_LDS_BYTES = 64 * 1024
+# MACA C500 exposes 64 KiB of shared memory per CTA.
+_MACA_SMEM_BYTES = 64 * 1024
 
 
 def _prefill_num_stages(
@@ -129,12 +131,16 @@ def _prefill_num_stages(
     """Pipeline depth for the prefill kernels. The default 3 stages need
     (block_q * heads + 3 * block_n) * head_dim elements of shared memory, which
     overflows gfx942's LDS for bf16 at head_dim 128; use the deepest that fits."""
-    if not is_gfx942_supported():
+    if is_maca():
+        lds_limit = _MACA_SMEM_BYTES
+    elif is_gfx942_supported():
+        lds_limit = _GFX942_LDS_BYTES
+    else:
         return 3
     itemsize = torch.empty((), dtype=dtype).element_size()
     for stages in (3, 2, 1):
         lds_bytes = (block_q * heads + stages * block_n) * head_dim * itemsize
-        if lds_bytes <= _GFX942_LDS_BYTES:
+        if lds_bytes <= lds_limit:
             return stages
     return 1
 

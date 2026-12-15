@@ -33,6 +33,11 @@ def _get_best_config(total_q: int):
         cfg for limit, cfg in table if total_q <= limit
     )
     if is_maca():
+        # Large-token prefill launches one program per (query token, KV head).
+        # One warp spills the [BLOCK_M, HEAD_DIM] fp32 accumulator and measures
+        # 43.5 ms at 8K rows; two warps measure 21.2 ms with identical output.
+        if total_q > 512:
+            return 16, 2, 1
         return min(block_n, 32), num_warps, 1
     return block_n, num_warps, num_stages
 

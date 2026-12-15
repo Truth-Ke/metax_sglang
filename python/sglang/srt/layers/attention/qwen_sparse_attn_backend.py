@@ -349,6 +349,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
 
+    def _qsa_ring_width(self) -> int:
+        return int(
+            getattr(self.token_to_kv_pool, "qsa_ring_width", self.compress_ratio)
+        )
+
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
         if forward_mode is None:
@@ -363,13 +368,14 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "Qwen QSA target verification supports only speculative_eagle_topk=1"
             )
         draft_tokens = int(getattr(spec_info, "draft_token_num", 0) or 0)
-        if draft_tokens > self.compress_ratio:
-            # The pending-group ring keys state by position % ratio; a verify
-            # window wider than the ratio would collide within one forward.
+        ring_width = self._qsa_ring_width()
+        if draft_tokens > ring_width:
+            # The pending-group ring keys state by position % ring_width; a
+            # verify window wider than the ring would collide within one
+            # forward. The pool sizes the ring to cover the draft window.
             raise NotImplementedError(
                 "Qwen QSA requires speculative_num_draft_tokens <= the QSA "
-                f"compress ratio ({self.compress_ratio}): the pending "
-                f"index-key ring holds one group; got {draft_tokens}"
+                f"pending ring width ({ring_width}): got {draft_tokens}"
             )
 
     @staticmethod
@@ -808,6 +814,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 logical_positions=ring_logical_positions,
                 compress_ratio=self.compress_ratio,
                 is_extend=group_member_rows is not None,
+                ring_width=self._qsa_ring_width(),
             )
             if write_locs.numel():
                 if group_member_rows is not None:
@@ -825,6 +832,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                         group_end_positions=group_positions.long(),
                         sequence_ids=group_sequence_ids.long(),
                         compress_ratio=self.compress_ratio,
+                        ring_width=self._qsa_ring_width(),
                     )
         indexer_metadata = QSAIndexerMetadata(
             sequence_lengths=sequence_lengths,
@@ -1268,6 +1276,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 logical_positions=current_positions,
                 compress_ratio=ratio,
                 is_extend=False,
+                ring_width=getattr(pool, "qsa_ring_width", ratio),
             )
         )
         metadata.graph_ring_group_locs.copy_(
@@ -1276,6 +1285,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 group_end_positions=current_positions,
                 sequence_ids=metadata.token_to_batch_idx.long(),
                 compress_ratio=ratio,
+                ring_width=getattr(pool, "qsa_ring_width", ratio),
             ).to(torch.int32)
         )
 

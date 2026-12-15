@@ -1,4 +1,5 @@
 import contextlib
+import importlib
 import logging
 import time
 from typing import Callable, List, Optional
@@ -12,7 +13,6 @@ from sglang.kernels.ops.speculative.topk1 import (
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
 from sglang.srt.environ import envs
 from sglang.srt.kv_canary.runner.canary_manager import context_tuple
-from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
 from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
@@ -21,10 +21,6 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseMultiStepDraftBackend,
 )
 from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
-from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
-from sglang.srt.layers.attention.trtllm_mla_backend import (
-    TRTLLMMLABackend,
-)
 from sglang.srt.layers.moe.utils import (
     draft_model_build_scope,
     speculative_moe_a2a_backend_context,
@@ -607,13 +603,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 or isinstance(self.draft_extend_attn_backend, QwenSparseAttnBackend)
             )
 
-        graph_supported_backend_types = [
-            TritonAttnBackend,
-            TRTLLMMLABackend,
-            TRTLLMHAAttnBackend,
-            FlashInferAttnBackend,
-            QwenSparseAttnBackend,
-        ]
+        graph_supported_backend_types = [TritonAttnBackend, QwenSparseAttnBackend]
+        # FlashInfer/TRT-LLM backends import flashinfer at module scope; some
+        # CUDA-like platforms (MetaX flashinfer 0.2.x) lack the required API.
+        for module_name, class_name in (
+            ("sglang.srt.layers.attention.flashinfer_backend", "FlashInferAttnBackend"),
+            ("sglang.srt.layers.attention.trtllm_mha_backend", "TRTLLMHAAttnBackend"),
+            ("sglang.srt.layers.attention.trtllm_mla_backend", "TRTLLMMLABackend"),
+        ):
+            try:
+                module = importlib.import_module(module_name)
+            except ImportError:
+                continue
+            graph_supported_backend_types.append(getattr(module, class_name))
         if _is_cuda or _is_musa:
             # DSA is CUDA-only; import lazily so non-CUDA builds don't pull in
             # deep_gemm and the rest of the sparse-attention stack at import time.
